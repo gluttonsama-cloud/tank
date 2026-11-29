@@ -512,6 +512,13 @@ async function loadOverview(forceMain = false, page = null) {
         if (line.last_change && line.last_change.reason !== progress) {
             row.lastElementChild.append(element("small", " · " + line.last_change.reason));
         }
+        if (line.collection && line.status === "running") {
+            const { state, message, sdk_games: sdkGames } = line.collection;
+            const label = ({ failed: "采集失败", paused: "采集暂停", pausing: "采集暂停中",
+                interrupted: "采集中断", queued: "采集排队", waiting: "采集等待", completed: "采集完成" })[state] || "采集中";
+            const detail = state === "failed" && message ? ` · ${message}` : sdkGames == null ? "" : ` · SDK 观测 ${sdkGames} 局`;
+            row.lastElementChild.append(element("small", ` · 副号${label}${detail}`));
+        }
         return row;
     }));
     renderTeamScore();

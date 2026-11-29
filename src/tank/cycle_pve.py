@@ -1,4 +1,4 @@
-"""Paired official practice gates and migration of the existing sampler."""
+"""Continuous PvE sampling and historical practice diagnostics."""
 
 import gzip
 import hashlib
@@ -62,7 +62,9 @@ def ensure_sampler(root, incumbent, candidate, reference, key=None):
         if key is None:
             rows = db.execute("""SELECT id FROM runs WHERE json_extract(plan,'$.mode')='active'
                 AND json_extract(plan,'$.target')='boss' AND json_extract(plan,'$.maps') IS NULL
-                ORDER BY paused,updated DESC LIMIT 1""").fetchone()
+                AND json_extract(plan,'$.account') IS NOT 'main'
+                AND paused=0 AND state IN ('queued','running','waiting','scheduled')
+                ORDER BY updated DESC LIMIT 1""").fetchone()
             key = rows[0] if rows else None
         if key is None:
             sampling.check_host(root)
@@ -255,6 +257,7 @@ def _scores(root, run, tier, grids):
 
 
 def gate(root, parent, candidate, incumbent, number, *, allow_enqueue=lambda: True):
+    """Run the former practice comparison protocol for diagnostics."""
     tiers = {}
     batches = {}
     map_reservations = {}

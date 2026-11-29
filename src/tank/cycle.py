@@ -14,6 +14,7 @@ from .eval_store import shard_lock, worker_lock
 from .workspace import project_root, read_json, write_json
 
 ROUTER = "v-15e8911654f47c9b997e691e2e8ac68c5ae3db466a06d89503f89098bb7e4ca3"
+PVE_COLLECTION = "pve-collection"
 
 
 def _spawn(root, module, args, log_file):
@@ -49,6 +50,8 @@ def _launch(root, line):
         with shard_lock(path, "service") as free:
             if not free:
                 return
+        if line == PVE_COLLECTION and time.time() - store.get(root, line, "launch_at", 0) < 15:
+            return
         store.put(root, line, launch_at=time.time())
         _spawn(root, "tank.cycle", [line], path / "worker.log")
 
@@ -250,6 +253,28 @@ def _finish(root, line, result, outcome, reason, *, changes=None, **extra):
     )
 
 
+def _pve_official_result(root, result, official, prior_submissions):
+    rows = online.refresh(root)["submissions"]
+    submission = official["submission"]
+    earlier = [row for row in rows if row["id"] != submission]
+    high = max(earlier, key=lambda row: row["score"], default=None)
+    historical = submission in prior_submissions
+    known = max((row for row in (rows if historical else earlier) if row["version_id"]),
+                key=lambda row: row["score"], default=None)
+    changes = {"official": official}
+    if known:
+        changes.update(incumbent=known["version_id"], score=known["score"])
+    extra = {"official": official, "official_baseline": {"submission": high["id"], "score": high["score"]} if high else None}
+    if not store.enabled(root, "pve"):
+        return
+    if historical:
+        return _finish(root, "pve", result, "already_evaluated", "复用既有正式成绩", changes=changes, **extra)
+    if high and official["score"] <= high["score"]:
+        return _finish(root, "pve", result, "rejected", "正式 40 局未超过历史最高", changes=changes, **extra)
+    changes.update(incumbent=result["candidate"], score=official["score"])
+    return _finish(root, "pve", result, "promoted", "刷新人机主力", changes=changes, **extra)
+
+
 def _process_result(root, line, result, live, submission):
     if not store.enabled(root, line):
         return
@@ -266,22 +291,18 @@ def _process_result(root, line, result, live, submission):
             changes={"selection_target": None},
         )
     if line == "pve":
-        parent = store.get(root, line, "sampler")
-        gate = cycle_pve.gate(
-            root, parent, candidate, base, result["round"], allow_enqueue=lambda: store.enabled(root, line)
-        )
-        if gate["status"] == "paused":
-            return
-        store.put(root, line, gate=gate)
-        if gate["status"] == "collecting":
-            store.put(root, line, phase="官网同图换边")
-            return
-        if gate["status"] == "rejected":
-            reason = "终极档增分不稳定，结束复测" if "boss_ci95_per_game" in gate else "官网四档配对增分未达标"
-            return _finish(root, line, result, "rejected", reason, practice=gate)
+        baseline = store.round_dir(root, line, result["round"]) / "official-baseline.json"
+        if not baseline.exists():
+            rows = online.refresh(root)["submissions"]
+            write_json(baseline, {"candidate": candidate, "submissions": [row["id"] for row in rows]})
+        prior = read_json(baseline)
+        if prior["candidate"] != candidate:
+            raise ValueError("该轮正式评测基准属于另一候选")
     if not store.enabled(root, line):
         return
     official = cycle_release.official_score(root, candidate, line=line)
+    if line == "pve" and (official["state"] == "paused" or not store.enabled(root, line)):
+        return
     if official["state"] == "failed":
         return _finish(
             root,
@@ -289,35 +310,15 @@ def _process_result(root, line, result, live, submission):
             result,
             "rejected",
             "官网评测失败",
+            changes={"official": official} if line == "pve" else None,
             official=official,
-            **({"practice": gate} if line == "pve" else {}),
         )
     if official["state"] != "completed":
         store.put(root, line, phase="等待正式 40 局", official=official)
         return
     score = official["score"]
     if line == "pve":
-        high = store.get(root, line, "score")
-        if high is not None and score <= high:
-            return _finish(
-                root,
-                line,
-                result,
-                "rejected",
-                "正式 40 局未超过主力",
-                official=official,
-                practice=gate,
-            )
-        return _finish(
-            root,
-            line,
-            result,
-            "promoted",
-            "刷新人机主力",
-            official=official,
-            practice=gate,
-            changes={"incumbent": candidate, "score": score},
-        )
+        return _pve_official_result(root, result, official, prior["submissions"])
     if score < 4333:
         return _finish(root, line, result, "rejected", "正式人机分未达 4333", official=official)
     from . import cycle_ladder
@@ -397,8 +398,10 @@ def _experiment(root, line, incumbent, submission, recipient):
         if (store.round_dir(root, line, prior) / "result.json").is_file():
             number = prior
     signature = _signature(root)
+    failures = ("rejected", "already_evaluated") if line == "pve" else ("rejected",)
     stalled = len(history) == 3 and all(
-        r["outcome"] == "rejected" and r["incumbent"] == incumbent and r.get("signature") == signature
+        r["outcome"] in failures and r["incumbent"] == incumbent and r.get("signature") == signature
+        and (line == "pvp" or "practice" not in r or "official" in r)
         for r in history
     )
     if stalled:
@@ -500,21 +503,50 @@ def tick(root, line):
             )
             version = best["version_id"] if best else ROUTER
             store.put(root, line, incumbent=version, score=best["score"] if best else None)
-        policy = read_json(root / "training/experiments/style-switch-v1/pilot.json")["policies"]
-        with worker_lock(store.folder(root) / line, "sampler-control") as acquired:
-            if not acquired or not store.enabled(root, line):
-                return
-            parent = cycle_pve.ensure_sampler(
-                root,
-                version,
-                store.get(root, line, "latest_candidate") or policy["B"],
-                policy["A"],
-                store.get(root, line, "sampler"),
-            )
-            store.put(root, line, sampler=parent)
         recipient = store.get(root, "pvp", "incumbent") or ROUTER
         if store.enabled(root, line):
             _experiment(root, line, version, None, recipient)
+
+
+def _pve_collection(root):
+    line = "pve"
+    with worker_lock(store.folder(root) / line, "sampler-control") as acquired:
+        if not acquired or not store.enabled(root, line):
+            return
+        parent = store.get(root, line, "sampler")
+        status = sampling.status(root, parent) if parent else None
+        retry = store.get(root, line, "collection_retry")
+        if parent:
+            record = sampling.record(root, parent)
+            cycle_paused = store.get(root, line, "collection_paused") == parent
+            if (cycle_paused and status["state"] == "paused") or (retry and status["state"] == "failed"):
+                status = sampling.resume(root, parent, False)
+            if cycle_paused and status["state"] not in ("paused", "pausing"):
+                store.put(root, line, collection_paused=None)
+            if record["paused"] or store.get(root, line, "dedicated_collection") == parent:
+                if not record["paused"] and status["state"] in ("paused", "interrupted"):
+                    status = sampling.resume(root, parent, False)
+                _collection_status(root, status)
+                store.put(root, line, collection_retry=None)
+                return
+        baseline = store.get(root, line, "collection_baseline")
+        if baseline:
+            candidate = reference = None
+        else:
+            baseline = store.get(root, line, "incumbent")
+            if baseline is None:
+                return
+            policies = read_json(root / "training/experiments/style-switch-v1/pilot.json")["policies"]
+            candidate = store.get(root, line, "latest_candidate") or policies["B"]
+            reference = policies["A"]
+        parent = cycle_pve.ensure_sampler(root, baseline, candidate, reference, parent)
+        _collection_status(root, sampling.status(root, parent))
+        store.put(root, line, collection_retry=None)
+
+
+def _collection_status(root, summary):
+    fields = ("id", "state", "games", "sdk_games", "message")
+    store.put(root, "pve", sampler=summary["id"], collection={field: summary[field] for field in fields})
 
 
 def _experience(root):
@@ -526,30 +558,40 @@ def _experience(root):
             store.put(root, "shared", experience_at=time.time(), experience=info)
 
 
-def service(root, line):
+def service(root, worker):
+    collection = worker == PVE_COLLECTION
+    line = "pve" if collection else worker
     loaded = _service_revision(root)
-    with shard_lock(store.folder(root) / line, "service") as acquired:
+    with shard_lock(store.folder(root) / worker, "service") as acquired:
         if not acquired:
             return
         while store.enabled(root, line) and _service_revision(root) == loaded:
             try:
-                tick(root, line)
-                _experience(root)
-                store.put(root, line, error=None, updated=time.time())
+                if collection:
+                    _pve_collection(root)
+                else:
+                    tick(root, line)
+                    _experience(root)
+                    store.put(root, line, error=None, updated=time.time())
             except Exception as error:  # noqa: BLE001 - 记录该线的故障，另一条线独立运行。
                 traceback.print_exc()
-                store.put(
-                    root,
-                    line,
-                    error=f"{type(error).__name__}: {error}",
-                    updated=time.time(),
-                )
+                message = f"{type(error).__name__}: {error}"
+                if collection:
+                    store.put(root, line, collection={"state": "failed", "message": message})
+                else:
+                    store.put(root, line, error=message, updated=time.time())
+            if worker == "pve" and store.enabled(root, line):
+                try:
+                    _launch(root, PVE_COLLECTION)
+                except OSError as error:
+                    traceback.print_exc()
+                    store.put(root, line, collection={"state": "failed", "message": str(error)})
             for _ in range(15):
                 if not store.enabled(root, line):
                     break
                 time.sleep(1)
     if store.enabled(root, line):
-        _launch(root, line)
+        _launch(root, worker)
 
 
 def _service_revision(root):
@@ -567,6 +609,10 @@ def line_status(root, line):
         rows = db.execute("SELECT name,value FROM state WHERE line=?", (line,)).fetchall()
     with shard_lock(store.folder(root) / line, "service") as free:
         values = {r[0]: json.loads(r[1]) for r in rows}
+        if line == "pve":
+            values.pop("gate", None)
+            values.pop("collection_retry", None)
+            values.pop("collection_paused", None)
         if flags and flags[0]:
             status = (
                 "running"
@@ -596,6 +642,7 @@ def dashboard(root):
                     "last_change",
                     "error",
                     "record",
+                    "collection",
                 )
             }
         )
@@ -639,20 +686,15 @@ def dispatch(root, args):
                     number = store.get(root, line, "number", 1)
                     (store.round_dir(root, line, number) / "failure.json").unlink(missing_ok=True)
                     if line == "pve":
-                        gate = store.get(root, line, "gate") or {}
-                        for batch in gate.get("batches", {}).values():
-                            if sampling.status(root, batch)["state"] in ("failed", "paused", "interrupted"):
-                                sampling.resume(root, batch, False)
-                        parent = store.get(root, line, "sampler")
-                        if parent and sampling.status(root, parent)["state"] == "failed":
-                            sampling.resume(root, parent, False)
+                        store.put(root, line, collection_retry=True)
                 _launch(root, line)
             elif line == "pve":
                 with worker_lock(store.folder(root) / line, "sampler-control") as acquired:
                     if not acquired:
                         raise ValueError("采样器正在交接，稍后重试暂停")
                     key = store.get(root, line, "sampler")
-                    if key and not store.enabled(root, line):
+                    if key and not store.enabled(root, line) and not sampling.record(root, key)["paused"]:
+                        store.put(root, line, collection_paused=key)
                         sampling.pause(root, key)
     data = {line: line_status(root, line) for line in lines}
     if args.op == "report":
