@@ -14,9 +14,9 @@ from seedcup import __version__ as sdk_version
 from seedcup.game import Game, generate_map, parse_action, rules
 from seedcup.game.bots import make_bot
 from seedcup.game.runner import match_info
-from seedcup.server.evaluation_scoring import summarize
 
 from tank import versions
+from tank.eval_plan import SCORE_ITEMS
 from tank.workspace import project_root, read_json, write_json
 
 if __package__:
@@ -35,6 +35,16 @@ class Case(NamedTuple):
 
 TIERS = ("sdk_rookie", "v31_boss_surrogate")
 BLAS_THREADS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def summarize(games):
+    # SDK 0.4.5 单局由引擎计分；正式报告按四项分别转为整数分再累加。
+    cents = dict.fromkeys(SCORE_ITEMS, 0)
+    for game in games:
+        score = game["result"]["scores"][game["side"]]
+        for item in SCORE_ITEMS:
+            cents[item] += round(score[item] * 100)
+    return {"score_cents": sum(cents.values()), "breakdown": {item: value / 100 for item, value in cents.items()}}
 
 
 class LocalBot:

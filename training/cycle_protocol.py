@@ -3,8 +3,10 @@
 import ast
 from pathlib import Path
 
+from seedcup import __version__ as sdk_version
 from seedcup.game import rules
 
+from tank.cycle_fit import SDK_PROOF, SDK_VERSION
 from tank.eval_plan import _runtime_identity, digest
 
 SOURCE = Path(__file__).parent
@@ -16,7 +18,7 @@ GAME_NODES = {
     "cycle_matches.py": {
         "GameCase", "Trial", "_map", "_bot", "_game", "series_verdict", "play",
     },
-    "evaluate_style_router.py": {"LocalBot"},
+    "evaluate_style_router.py": {"LocalBot", "summarize"},
     "boss_specialist_policy.py": {
         "_SnapshotSourceLoader", "_SnapshotFinder", "_SNAPSHOT_FINDER", "_snapshot_package", "load_strategy",
     },
@@ -46,7 +48,9 @@ def _gameplay_sources(folder):
 
 
 def game_protocol(root):
-    return _runtime_identity(root, _gameplay_sources(SOURCE), cpp=False) | {"rules": rules.RULES_VERSION, "format": 2}
+    proof = SDK_PROOF if sdk_version == SDK_VERSION else "SHA256SUMS"
+    runtime = _runtime_identity(root, _gameplay_sources(SOURCE), cpp=False, sdk_proof=proof)
+    return runtime | {"rules": rules.RULES_VERSION, "format": 2}
 
 
 def equivalent_gameplay(root, prior, current):

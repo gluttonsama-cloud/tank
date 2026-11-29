@@ -12,6 +12,25 @@ from training import cycle_matches, cycle_protocol, cycle_train
 from training.boss_specialist_policy import load_strategy
 
 
+def test_training_summary_preserves_sdk_cent_rounding():
+    first = {"kill": 100, "damage": 29.37, "survive": 12.34, "time": 16.67}
+    second = {"kill": 0, "damage": 7.83, "survive": 8.67, "time": 0}
+    rows = [{"side": side, "result": {"scores": [first, second]}} for side in (0, 1, 1)]
+    assert cycle_matches.summarize(rows) == {
+        "score_cents": 19138,
+        "breakdown": {"kill": 100, "damage": 45.03, "survive": 29.68, "time": 16.67},
+    }
+
+
+def test_old_sdk_rounds_do_not_feed_parameter_or_transfer_selection(tmp_path, monkeypatch):
+    monkeypatch.setattr(cycle_train, "sdk_version", "0.4.5")
+    monkeypatch.setattr(cycle_train.rules, "RULES_VERSION", "2.7-prelim")
+    for number, (sdk, rules) in enumerate((("0.4.5", "2.7-prelim"), ("0.4.3", "2.6-prelim")), 1):
+        out = tmp_path / ".local/cycle/pve/rounds" / f"{number:06}"
+        write_json(out / "result.json", {"round": number, "inputs": {"sdk": sdk, "rules": rules}})
+    assert [row["round"] for row in cycle_train._prior_rounds(tmp_path, "pve")] == [1]
+
+
 def test_series_uses_uncapped_damage_only_when_wins_tie(monkeypatch):
     def game(candidate, opponent, case):
         assert (candidate, opponent) == ("candidate", "opponent")
@@ -101,6 +120,7 @@ def test_single_ability_snapshot_can_be_applied_to_official_shaped_bundle(tmp_pa
     assert load_strategy(versions.snapshot_data(tmp_path, candidate)).__name__ == "CyclePolicy"
     assert versions.compare(tmp_path, original, candidate)["modified"] == ["submission.json"]
     assert read_json(source / "cycle_ability.json") == {cycle_train.ABILITY: .3}
+    cycle_train._copy_package(versions.snapshot_data(tmp_path, original), source)
     cycle_train._ability(source, .3)
     assert versions.create_from_directory(tmp_path, source, "candidate")["id"] == candidate
 

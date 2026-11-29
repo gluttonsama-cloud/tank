@@ -75,6 +75,53 @@ def test_definitively_invalid_terminal_score_fails_once(tmp_path, monkeypatch):
     assert submit.call_count == 1
 
 
+def test_sdk_upgrade_reads_existing_submission_without_enqueueing(tmp_path, monkeypatch):
+    from tank.workspace import write_json
+
+    client = _client(monkeypatch)
+    _enabled(tmp_path, "pve", True)
+    upload = Mock()
+    enqueue = Mock()
+    lookup = Mock(return_value={"id": 12, "evaluation": None})
+    monkeypatch.setattr(online, "submit", upload)
+    monkeypatch.setattr(online, "_submit_evaluation", enqueue)
+    monkeypatch.setattr(online, "status", lookup)
+
+    def existing():
+        return cycle_release.official_score(tmp_path, "version", line="pve", already_submitted_only=True)
+
+    assert existing() == {"state": "unsubmitted"}
+    online.OnlineClient.login.assert_not_called()
+    lookup.assert_not_called()
+    write_json(tmp_path / ".local/online/submissions/57-12.json", {"id": 12, "version_id": "version"})
+    assert existing() == {"state": "unsubmitted", "submission": 12}
+    lookup.return_value["evaluation"] = {"status": "queued"}
+    assert existing() == {"state": "waiting", "submission": 12}
+    upload.assert_not_called()
+    enqueue.assert_not_called()
+    client.request.assert_not_called()
+
+
+def test_sdk_upgrade_recovers_lost_upload_receipt_by_zip_digest(tmp_path, monkeypatch):
+    from tank.workspace import read_json
+
+    client = _client(monkeypatch)
+    _enabled(tmp_path, "pvp", True)
+    package = {"version_id": "version", "sha256": "exact", "path": "local.zip"}
+    monkeypatch.setattr(online, "_existing_package", Mock(return_value=package))
+    client.request.return_value = {"submissions": [
+        {"id": 10, "sha256": "differs", "evaluation": {"status": "queued"}},
+        {"id": 12, "sha256": "exact", "evaluation": {"status": "queued"}},
+    ]}
+    upload = Mock()
+    monkeypatch.setattr(online, "submit", upload)
+    result = cycle_release.official_score(tmp_path, "version", line="pvp", already_submitted_only=True)
+    assert result == {"state": "waiting", "submission": 12}
+    assert read_json(tmp_path / ".local/online/submissions/57-12.json")["version_id"] == "version"
+    client.request.assert_called_once_with("GET", online.SUBMISSIONS)
+    upload.assert_not_called()
+
+
 def _review():
     return {"previous": "old", "previous_submission": 11, "current": "new", "since": 100, "rolling_back": True}
 
