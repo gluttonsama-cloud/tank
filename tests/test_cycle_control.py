@@ -1,3 +1,4 @@
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -23,23 +24,134 @@ def enable(root, line):
         db.execute("INSERT INTO lines VALUES(?,1)", (line,))
 
 
-def test_official_pve_submit_never_selects_ladder(tmp_path, monkeypatch):
+@pytest.mark.parametrize("practice_state", ["collecting", "rejected"])
+@pytest.mark.parametrize("score,outcome", [(9000, "rejected"), (9524.8, "rejected"), (9580, "promoted")])
+def test_official_pve_submit_uses_only_formal_score(tmp_path, monkeypatch, practice_state, score, outcome):
     enable(tmp_path, "pve")
-    cycle_store.put(tmp_path, "pve", incumbent="old", score=8000, sampler="parent")
-    monkeypatch.setattr(cycle_pve, "gate", lambda *args, **kwargs: {"status": "accepted"})
+    cycle_store.put(tmp_path, "pve", incumbent="old", score=8710.6, sampler="parent", dedicated_collection="parent",
+                    gate={"status": practice_state, "batches": {"boss": "legacy"}})
+    replies = iter([{"state": "waiting", "submission": 2},
+                    {"state": "completed", "submission": 2, "score": score}])
+    calls = []
+    best = {"id": 1, "version_id": "known-best", "score": 9524.8}
+    candidate = {"id": 2, "version_id": "new", "score": score}
+    boards = iter([{"submissions": [best]}, {"submissions": [candidate, best]}])
+    monkeypatch.setattr(cycle.online, "refresh", lambda root: next(boards))
+
+    def official_score(root, version, *, line):
+        calls.append((version, line))
+        return next(replies)
+
+    monkeypatch.setattr(cycle_release, "official_score", official_score)
     monkeypatch.setattr(
-        cycle_release,
-        "official_score",
-        lambda *args, **kwargs: {"state": "completed", "submission": 2, "score": 8200},
+        cycle_pve, "gate", lambda *args, **kwargs: pytest.fail("PvE promotion read a practice batch"),
     )
     monkeypatch.setattr(
         cycle_ladder,
         "request_activation",
-        lambda *args: pytest.fail("PvE changed ladder"),
+        lambda *args, **kwargs: pytest.fail("PvE changed ladder"),
     )
     cycle._process_result(tmp_path, "pve", result(), "old", None)
+    assert cycle_store.get(tmp_path, "pve", "phase") == "等待正式 40 局"
+    assert not cycle_store.history(tmp_path, "pve")
+    cycle._process_result(tmp_path, "pve", result(), "old", None)
+    assert calls == [("new", "pve"), ("new", "pve")]
+    assert cycle_store.get(tmp_path, "pve", "incumbent") == ("new" if outcome == "promoted" else "known-best")
+    row, = cycle_store.history(tmp_path, "pve")
+    assert (row["outcome"], row["official"]["submission"]) == (outcome, 2)
+    assert row["official_baseline"] == {"submission": 1, "score": 9524.8}
+    assert cycle.line_status(tmp_path, "pve")["official"] == row["official"]
+    assert "practice" not in row
+
+
+@pytest.mark.parametrize("already_evaluated", [True, False])
+def test_same_snapshot_history_remains_the_formal_score_baseline(tmp_path, monkeypatch, already_evaluated):
+    enable(tmp_path, "pve")
+    best = {"id": 1, "version_id": "new", "score": 9524.8}
+    candidate = {"id": 2, "version_id": "new", "score": 9000}
+    first = [candidate, best] if already_evaluated else [best]
+    boards = iter([{"submissions": first}, {"submissions": [candidate, best]}])
+    monkeypatch.setattr(cycle.online, "refresh", lambda root: next(boards))
+    monkeypatch.setattr(cycle_release, "official_score",
+                        lambda *args, **kwargs: {"state": "completed", "submission": 2, "score": 9000})
+    cycle._process_result(tmp_path, "pve", result(), "old", None)
+    row, = cycle_store.history(tmp_path, "pve")
+    assert row["outcome"] == ("already_evaluated" if already_evaluated else "rejected")
+    assert row["official_baseline"] == {"submission": 1, "score": 9524.8}
     assert cycle_store.get(tmp_path, "pve", "incumbent") == "new"
-    assert cycle_store.history(tmp_path, "pve")[0]["outcome"] == "promoted"
+    assert cycle_store.get(tmp_path, "pve", "score") == 9524.8
+    assert cycle_store.get(tmp_path, "pve", "last_change") is None
+
+
+def test_pve_runs_multiple_official_ticks_while_collection_is_blocked(tmp_path, monkeypatch):
+    enable(tmp_path, "pve")
+    entered, release = Event(), Event()
+    ticks = []
+    launches = []
+    monkeypatch.setattr(cycle, "_launch", lambda root, worker: launches.append(worker))
+    monkeypatch.setattr(cycle, "_experience", lambda root: None)
+    monkeypatch.setattr(cycle, "_service_revision", lambda root: ())
+    monkeypatch.setattr(cycle.time, "sleep", lambda seconds: None)
+
+    def failed_sampler(root):
+        entered.set()
+        release.wait(timeout=10)
+        raise ValueError("副号采样失败")
+
+    def official_tick(root, line):
+        ticks.append(line)
+        if len(ticks) == 2:
+            with cycle_store.database(root) as db:
+                db.execute("UPDATE lines SET enabled=0 WHERE line='pve'")
+
+    monkeypatch.setattr(cycle, "_pve_collection", failed_sampler)
+    monkeypatch.setattr(cycle, "tick", official_tick)
+    worker = Thread(target=cycle.service, args=(tmp_path, cycle.PVE_COLLECTION), daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(timeout=5)
+        cycle.service(tmp_path, "pve")
+        assert worker.is_alive()
+    finally:
+        release.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert ticks == ["pve", "pve"]
+    assert launches == [cycle.PVE_COLLECTION]
+    status = cycle.line_status(tmp_path, "pve")
+    assert status["error"] is None
+    assert status["collection"] == {"state": "failed", "message": "ValueError: 副号采样失败"}
+
+
+@pytest.mark.parametrize("manually_paused", [True, False])
+def test_pve_resume_only_recovers_the_current_collection(tmp_path, monkeypatch, manually_paused):
+    cycle_store.put(tmp_path, "pve", collection_baseline="fixed", sampler="parent", dedicated_collection="parent",
+                    gate={"status": "collecting", "batches": {"boss": "legacy"}})
+    launches = []
+    monkeypatch.setattr(cycle, "_launch", lambda root, line: launches.append(line))
+    states = {"parent": "paused" if manually_paused else "failed"}
+    calls = []
+
+    def sampler_status(root, key):
+        return {"id": key, "state": states[key], "games": 12, "sdk_games": 9, "message": ""}
+
+    def sampler_resume(root, key, foreground):
+        calls.append((key, foreground))
+        states[key] = "waiting" if key == "parent" else "scheduled"
+        return sampler_status(root, key)
+
+    monkeypatch.setattr(cycle.sampling, "status", sampler_status)
+    monkeypatch.setattr(cycle.sampling, "resume", sampler_resume)
+    monkeypatch.setattr(cycle.sampling, "record", lambda root, key: {"paused": manually_paused})
+    monkeypatch.setattr(cycle_pve, "ensure_sampler", lambda *args: pytest.fail("dedicated plan was reconfigured"))
+    cycle_store.finish(tmp_path, "pve", result(), "promoted", "刷新人机主力")
+    cycle.dispatch(tmp_path, SimpleNamespace(op="resume", line="pve"))
+    assert launches == ["pve"]
+    assert not calls
+    cycle._pve_collection(tmp_path)
+    cycle._pve_collection(tmp_path)
+    assert calls == ([] if manually_paused else [("parent", False)])
+    assert cycle.line_status(tmp_path, "pve")["collection"]["sdk_games"] == 9
 
 
 @pytest.mark.parametrize("score,expected_calls", [(4332.99, 0), (4333, 1)])

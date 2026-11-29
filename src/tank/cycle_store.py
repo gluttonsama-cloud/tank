@@ -119,7 +119,6 @@ def finish(root, line, result, outcome, reason, *, changes=None, **extra):
         values = {
             "phase": reason,
             "latest_candidate": result["candidate"],
-            "gate": None,
             **(changes or {}),
         }
         if outcome == "promoted":
