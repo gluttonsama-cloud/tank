@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tank import cycle, cycle_ladder, cycle_pve, cycle_release, cycle_store
+from tank import cycle, cycle_ladder, cycle_pve, cycle_release, cycle_store, online
 
 
 def result(**overrides):
@@ -228,6 +228,100 @@ def test_late_completed_round_is_resumed_and_recorded_once(tmp_path):
     (row,) = cycle_store.history(tmp_path, "pve")
     assert row["outcome"] == "promoted" and row["prior_decision"]["outcome"] == "superseded"
     assert cycle_store.get(tmp_path, "pve", "incumbent") == "new"
+
+
+@pytest.mark.parametrize("state", ["unsubmitted", "waiting", "completed"])
+def test_sdk_upgrade_keeps_old_evidence_and_polls_only_existing_evaluation(tmp_path, monkeypatch, state):
+    from tank.eval_store import shard_lock
+    from tank.workspace import read_json, write_json
+
+    enable(tmp_path, "pve")
+    out = cycle_store.round_dir(tmp_path, "pve", 1)
+    request = {"line": "pve", "round": 1, "incumbent": "old", "recipient": "pvp", "signature": "old-sdk"}
+    legacy = request | {"candidate": "new", "accepted": True}
+    write_json(out / "request.json", request)
+    write_json(out / "plan.json", {"sdk": "0.4.3", "rules": "2.6-prelim"})
+    write_json(out / "result.json", legacy)
+    monkeypatch.setattr(cycle, "_spawn", lambda *_: pytest.fail("old checkpoint relaunched"))
+    calls = []
+
+    def existing(root, version, *, line, already_submitted_only=False):
+        calls.append((root, version, line, already_submitted_only))
+        return {"state": state} if state == "unsubmitted" else {"state": state, "submission": 12}
+
+    monkeypatch.setattr(cycle_release, "official_score", existing)
+    with shard_lock(out, "fit"):
+        assert cycle._round(tmp_path, "pve", "old", 1, "pvp") is None
+        assert not calls
+    assert cycle._round(tmp_path, "pve", "old", 1, "pvp") is None
+    assert calls == [(tmp_path, "new", "pve", True)]
+    assert read_json(out / "result.json") == legacy
+    history = cycle_store.history(tmp_path, "pve")
+    if state == "waiting":
+        assert not history
+        assert cycle_store.get(tmp_path, "pve", "official") == {"state": "waiting", "submission": 12}
+    else:
+        (record,) = history
+        assert record["outcome"] == "superseded" and record["sdk_superseded"]
+        if state == "completed":
+            assert record["official"] == {"state": "completed", "submission": 12}
+
+
+def test_sdk_upgrade_lets_pending_ladder_activation_settle(tmp_path, monkeypatch):
+    from tank.workspace import write_json
+
+    enable(tmp_path, "pvp")
+    out = cycle_store.round_dir(tmp_path, "pvp", 1)
+    request = {"line": "pvp", "round": 1, "incumbent": "old", "recipient": "pve", "signature": "old-sdk"}
+    write_json(out / "request.json", request)
+    write_json(out / "plan.json", {"sdk": "0.4.3", "rules": "2.6-prelim"})
+    write_json(out / "result.json", request | {"candidate": "new", "accepted": True})
+    monkeypatch.setattr(cycle_release, "official_score",
+                        lambda *_, **__: {"state": "completed", "submission": 12, "score": 8000})
+    cycle_store.put(tmp_path, "pvp", selection_target=12,
+                    ladder={"pending_submission": 12, "action": "waiting"})
+    assert cycle._round(tmp_path, "pvp", "old", 1, "pve") is None
+    assert not cycle_store.history(tmp_path, "pvp")
+    assert cycle_store.get(tmp_path, "pvp", "selection_target") == 12
+
+    activation = {"current": "new", "previous": "old", "previous_submission": 7, "since": 100}
+    write_json(out / "activation.json", activation)
+    cycle_store.put(tmp_path, "pvp", ladder={"pending_submission": None, "action": "waiting_activation_selection",
+                                             "active_submission": 12, "active_version": "new"})
+    assert cycle._round(tmp_path, "pvp", "new", 1, "pve") is None
+    assert cycle_store.history(tmp_path, "pvp")[0]["sdk_superseded"]
+    assert cycle_store.get(tmp_path, "pvp", "selection_target") is None
+    assert cycle_store.get(tmp_path, "pvp", "review") == activation
+
+
+@pytest.mark.parametrize("state", ["frozen", "missing-plan", "old-sdk", "result", "failure"])
+def test_pvp_network_outage_only_resumes_frozen_local_fit(tmp_path, monkeypatch, state):
+    from tank.workspace import write_json
+
+    enable(tmp_path, "pvp")
+    cycle_store.put(tmp_path, "pvp", number=1)
+    out = cycle_store.round_dir(tmp_path, "pvp", 1)
+    request = {"line": "pvp", "round": 1, "incumbent": "old", "recipient": "pve", "signature": "same"}
+    write_json(out / "request.json", request)
+    if state != "missing-plan":
+        sdk, rules = ("0.4.3", "2.6-prelim") if state == "old-sdk" else ("0.4.5", "2.7-prelim")
+        write_json(out / "plan.json", request | {"sdk": sdk, "rules": rules})
+    if state in ("result", "failure"):
+        write_json(out / f"{state}.json", {})
+
+    def offline(*_, **__):
+        raise online.RequestUncertain("官网暂时不可用")
+
+    launched = []
+    monkeypatch.setattr(cycle_ladder, "tick", offline)
+    monkeypatch.setattr(cycle, "_budget", lambda _: 2)
+    monkeypatch.setattr(cycle, "_spawn", lambda _root, module, args, _log: launched.append((module, args)))
+    monkeypatch.setattr(cycle_release, "official_score", lambda *_a, **_kw: pytest.fail("queried official score"))
+    monkeypatch.setattr(cycle, "_process_result", lambda *_: pytest.fail("processed result while offline"))
+    with pytest.raises(online.RequestUncertain):
+        cycle.tick(tmp_path, "pvp")
+    assert launched == ([("tank.cycle_fit", ["pvp", "1"])] if state == "frozen" else [])
+    assert not cycle_store.history(tmp_path, "pvp")
 
 
 def test_single_slot_legacy_sampler_still_pairs_both_versions(tmp_path):

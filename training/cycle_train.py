@@ -125,15 +125,16 @@ def _params(folder):
 
 
 def _ability(folder, blend):
-    ability_path = folder / "cycle_ability.json"
-    if not ability_path.exists():
-        manifest = read_json(folder / "submission.json")
+    manifest_path = folder / "submission.json"
+    manifest = read_json(manifest_path)
+    entrypoint = "cycle_policy.py:CyclePolicy"
+    if manifest["entrypoint"] != entrypoint:
         source, name = manifest["entrypoint"].split(":")
         module = ".".join(Path(source).with_suffix("").parts)
         (folder / "cycle_base.py").write_text(f"from {module} import {name} as BasePolicy\n", encoding="utf-8")
         shutil.copyfile(Path(__file__).with_name("cycle_policy.py"), folder / "cycle_policy.py")
-        write_json(folder / "submission.json", manifest | {"entrypoint": "cycle_policy.py:CyclePolicy"})
-    write_json(ability_path, {ABILITY: blend})
+        write_json(manifest_path, manifest | {"entrypoint": entrypoint})
+    write_json(folder / "cycle_ability.json", {ABILITY: blend})
 
 
 def _copy_package(source, directory):
@@ -240,7 +241,10 @@ def _prior_rounds(root, line, before=None):
     folder = root / ".local/cycle" / line / "rounds"
     for path in sorted(folder.glob("[0-9]*/result.json"), reverse=True):
         if before is None or int(path.parent.name) < before:
-            yield read_json(path)
+            result = read_json(path)
+            inputs = result.get("inputs", {})
+            if (inputs.get("sdk"), inputs.get("rules")) == (sdk_version, rules.RULES_VERSION):
+                yield result
 
 
 def _feedback(root, line, round_number):
@@ -454,10 +458,10 @@ def _evidence(out, line, cross, protocol, prefix=Path()):
             "sha256": {name: sha256((out / file).read_bytes()).hexdigest() for name, file in files.items()}}
 
 
-def verify_evidence(root, out, result):
+def verify_evidence(root, out, result, *, protocol=None):
     """Raise when a result cannot be traced to the exact current evaluation inputs."""
     evidence = result.get("evidence")
-    if not evidence or not equivalent_gameplay(root, evidence["protocol"], _protocol(root)):
+    if not evidence or not equivalent_gameplay(root, evidence["protocol"], protocol or _protocol(root)):
         raise ValueError("本地结果缺少同协议的策略快照和配对证据")
     line, cross = result["line"], result["cross_line"]
     policies = {"test/candidate.json": result["candidate"], "test/incumbent.json": result["incumbent"]}
@@ -593,6 +597,9 @@ def revalidate(root, out, result=None, workers=4):
         if result and any(result[key] != report[key] for key in ("line", "round", "incumbent", "candidate")):
             raise ValueError("结果与请求补验的轮次或策略不一致")
         protocol = _protocol(root)
+        inputs = report["inputs"]
+        if (inputs.get("sdk"), inputs.get("rules")) != (sdk_version, rules.RULES_VERSION):
+            raise ValueError("旧 SDK 或规则的报告须保留原始证据并开启新轮次")
         previous = report.get("evidence", {})
         cross = report["cross_line"]
         if cross["status"] == "tested" and "mode" not in cross:
@@ -602,7 +609,7 @@ def revalidate(root, out, result=None, workers=4):
             if report["cross_line"] != cross:
                 write_json(path, report)
             return report
-        inputs, cross, line = report["inputs"], report["cross_line"], report["line"]
+        cross, line = report["cross_line"], report["line"]
         if reused := _done_revalidation(root, out, report, protocol, previous):
             prefix, bound_protocol, completed = reused
             return _save_revalidation(root, out, report, prefix, bound_protocol, completed)
@@ -783,13 +790,14 @@ def _profile(root):
     opponents = _paths(root, records)
     router = _paths(root, {"router": ROUTER})["router"]
     tasks = _trials(router, opponents, cases)
-    identity = digest([_protocol(root), records, ROUTER, WORKER_LEVELS])
+    protocol = _protocol(root)
+    identity = digest([protocol, records, ROUTER, WORKER_LEVELS])
     previous = read_json(progress) if progress.exists() else None
     if previous and previous["identity"] == identity and previous["status"] != "completed":
         state = previous
     else:
         started_at = time()
-        state = {"identity": identity, "profiles": [], "status": "ready", "active_workers": None,
+        state = {"identity": identity, "protocol": protocol, "profiles": [], "status": "ready", "active_workers": None,
                  "sdk_action_lag_baseline": sdk_action_lag(root, started_at - 600, started_at)}
     for line in ("pvp", "pve"):
         for lock_path in (cycle / line / "rounds").glob("*/round.lock"):

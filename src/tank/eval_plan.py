@@ -109,10 +109,10 @@ def list_suites(root):
     return [get_suite(root, path.stem) for path in sorted((root / "suites").glob("*.json"))]
 
 
-def _sdk_identity(root):
-    wheel_hash, wheel_name = (root / "resource" / "SHA256SUMS").read_text(encoding="utf-8").split()
+def _sdk_identity(root, proof="SHA256SUMS"):
+    wheel_hash, wheel_name = (root / "resource" / proof).read_text(encoding="utf-8").split()
     if not HASH.fullmatch(wheel_hash):
-        raise ValueError("resource/SHA256SUMS 的 SHA-256 格式错误")
+        raise ValueError(f"resource/{proof} 的 SHA-256 格式错误")
     wheel = root / "resource" / wheel_name.lstrip("*")
     if not wheel.is_file() or hashlib.sha256(wheel.read_bytes()).hexdigest() != wheel_hash:
         raise ValueError(f"官方 SDK 安装包缺失或摘要不符 {wheel.name}")
@@ -139,8 +139,8 @@ def _source_hashes(files):
     return {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
 
 
-def _runtime_identity(root, files, *, cpp):
-    sdk_hash = _sdk_identity(root)
+def _runtime_identity(root, files, *, cpp, sdk_proof="SHA256SUMS"):
+    sdk_hash = _sdk_identity(root, sdk_proof)
     dist = importlib.metadata.distribution("numpy")
     if (dist.version != numpy.__version__
             or Path(dist.locate_file("numpy/__init__.py")).resolve() != Path(numpy.__file__).resolve()):

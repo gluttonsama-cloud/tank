@@ -8,7 +8,7 @@ import sys
 import time
 import traceback
 
-from . import cycle_pve, cycle_release, online, practice_priority, sampling
+from . import cycle_fit, cycle_pve, cycle_release, online, practice_priority, sampling
 from . import cycle_store as store
 from .eval_store import shard_lock, worker_lock
 from .workspace import project_root, read_json, write_json
@@ -20,18 +20,20 @@ PVE_COLLECTION = "pve-collection"
 def _spawn(root, module, args, log_file):
     log_file.parent.mkdir(parents=True, exist_ok=True)
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    python = (
-        os.path.join(os.path.dirname(sys.executable), "pythonw.exe") if os.name == "nt" else sys.executable
-    )
-    env = os.environ | {
-        "PYTHONUTF8": "1",
+    env = cycle_fit.environment(root) if module == "tank.cycle_fit" else os.environ | {"PYTHONUTF8": "1"}
+    env |= {
         "OPENBLAS_NUM_THREADS": "1",
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
     }
+    if module == "tank.cycle_fit":
+        command = cycle_fit.command(root, *args)
+    else:
+        python = os.path.join(os.path.dirname(sys.executable), "pythonw.exe") if os.name == "nt" else sys.executable
+        command = [python, "-B", "-m", module, *args]
     with log_file.open("ab") as log:
         return subprocess.Popen(
-            [python, "-B", "-m", module, *args],
+            command,
             cwd=root,
             env=env,
             stdin=subprocess.DEVNULL,
@@ -70,6 +72,7 @@ def resume_enabled(root):
 
 def _signature(root):
     digest = hashlib.sha256()
+    digest.update((root / "resource" / cycle_fit.SDK_PROOF).read_bytes())
     for path in sorted((root / "training").glob("cycle_*.py")):
         digest.update(path.read_bytes())
     pool = store.folder(root) / "pvp/opponents.json"
@@ -149,10 +152,55 @@ def _budget(root):
     return max(1, total // max(1, active))
 
 
-def _round(root, line, live, number, recipient):
+def _retire_old_sdk(root, line, out, request):
+    with shard_lock(out, "fit") as free:
+        if not free:
+            store.put(root, line, phase="等待旧规则训练结束")
+            return
+        result_file = out / "result.json"
+        result = read_json(result_file) if result_file.is_file() else {}
+        if result and any(result[k] != request[k] for k in ("incumbent", "recipient", "line", "round")):
+            raise ValueError("训练结果与该轮登记的线路、轮次或快照不同")
+        candidate = result.get("candidate")
+        official = {}
+        if candidate and result["accepted"]:
+            receipt = cycle_release.official_score(root, candidate, line=line, already_submitted_only=True)
+            if receipt["state"] in ("paused", "waiting"):
+                store.put(root, line, phase="等待既有正式评测", official=receipt)
+                return
+            if "submission" in receipt:
+                official = {"official": receipt}
+        changes = official.copy()
+        if line == "pvp" and official:
+            target = store.get(root, line, "selection_target")
+            if target == receipt["submission"]:
+                ladder = store.get(root, line, "ladder")
+                if ladder["pending_submission"] == target or ladder["action"] == "activation_pending":
+                    store.put(root, line, phase="等待既有天梯换版结算", **official)
+                    return
+                changes["selection_target"] = None
+                activation = out / "activation.json"
+                if (ladder.get("active_submission"), ladder.get("active_version")) == (target, candidate) and activation.is_file():
+                    review = read_json(activation)
+                    if review["current"] != candidate or review["previous"] != request["incumbent"]:
+                        raise ValueError("天梯换版记录与旧轮策略不一致")
+                    changes["review"] = review
+        _finish(
+            root, line, request | {"candidate": candidate}, "superseded",
+            f"规则已升级至 {cycle_fit.RULES_VERSION}，开启新轮次",
+            changes=changes or None, sdk_superseded=True, **official,
+        )
+
+
+def _round(root, line, live, number, recipient, *, training_only=False):
     out = store.round_dir(root, line, number)
     result_file = out / "result.json"
     request_file = out / "request.json"
+    plan_file = out / "plan.json"
+    failure = out / "failure.json"
+    if training_only and (not (request_file.is_file() and plan_file.is_file())
+                          or result_file.is_file() or failure.is_file()):
+        return None
     if not request_file.exists():
         write_json(
             request_file,
@@ -166,16 +214,20 @@ def _round(root, line, live, number, recipient):
             },
         )
     request = read_json(request_file)
+    if plan_file.is_file():
+        plan = read_json(plan_file)
+        if (plan["sdk"], plan["rules"]) != (cycle_fit.SDK_VERSION, cycle_fit.RULES_VERSION):
+            if not training_only:
+                _retire_old_sdk(root, line, out, request)
+            return None
     verify_only = False
     if result_file.is_file():
+        if training_only:
+            return None
         result = read_json(result_file)
         if any(result[k] != request[k] for k in ("incumbent", "recipient", "line", "round")):
             raise ValueError("训练结果与该轮登记的线路、轮次或快照不同")
-        from training.cycle_train import verify_evidence
-
-        try:
-            verify_evidence(root, out, result)
-        except ValueError:
+        if not cycle_fit.verify_report(root, line, number):
             verify_only = True
             with shard_lock(store.folder(root), "profile") as free:
                 if not free:
@@ -191,8 +243,9 @@ def _round(root, line, live, number, recipient):
     workers_file = out / "workers.json"
     if not workers_file.exists() or read_json(workers_file)["workers"] != budget:
         write_json(workers_file, {"workers": budget})
-    failure = out / "failure.json"
     if failure.is_file():
+        if training_only:
+            return None
         if not verify_only and request["signature"] != _signature(root):
             stale = {
                 "round": number,
@@ -393,7 +446,8 @@ def _experiment(root, line, incumbent, submission, recipient):
             _update_opponents(root, previous)
             store.put(root, line, opponents_incumbent=incumbent)
     number = history[0]["round"] + 1 if history else 1
-    if history and history[0]["outcome"] == "superseded" and history[0]["candidate"] is None:
+    if (history and history[0]["outcome"] == "superseded" and history[0]["candidate"] is None
+            and not history[0].get("sdk_superseded")):
         prior = history[0]["round"]
         if (store.round_dir(root, line, prior) / "result.json").is_file():
             number = prior
@@ -423,7 +477,7 @@ def _experiment(root, line, incumbent, submission, recipient):
                         running = not free
                     if not running and time.time() - store.get(root, "shared", "profile_launch", 0) > 10:
                         store.put(root, "shared", profile_launch=time.time())
-                        _spawn(root, "tank.cycle", ["profile"], store.folder(root) / "profile.log")
+                        _spawn(root, "tank.cycle_fit", ["profile"], store.folder(root) / "profile.log")
             store.put(root, line, phase="测量训练吞吐")
             return
     store.put(root, line, number=number, phase="本地配对训练")
@@ -433,15 +487,27 @@ def _experiment(root, line, incumbent, submission, recipient):
         _process_result(root, line, result, incumbent, submission)
 
 
+def _resume_local_round(root, line):
+    number = store.get(root, line, "number", 1)
+    request_file = store.round_dir(root, line, number) / "request.json"
+    if request_file.is_file() and store.enabled(root, line):
+        request = read_json(request_file)
+        _round(root, line, request["incumbent"], number, request["recipient"], training_only=True)
+
+
 def tick(root, line):
     if line == "pvp":
         from . import cycle_ladder
 
-        live = cycle_ladder.tick(
-            root,
-            allow_challenge=lambda: store.enabled(root, line),
-            pending_only=store.get(root, line, "selection_target"),
-        )
+        try:
+            live = cycle_ladder.tick(
+                root,
+                allow_challenge=lambda: store.enabled(root, line),
+                pending_only=store.get(root, line, "selection_target"),
+            )
+        except online.OnlineError:
+            _resume_local_round(root, line)
+            raise
         version = live["active_version"]
         public = {
             k: live.get(k)
@@ -723,11 +789,4 @@ def dispatch(root, args):
 
 
 if __name__ == "__main__":
-    root = project_root()
-    if sys.argv[1] == "profile":
-        from training.cycle_train import profile
-
-        if not (store.folder(root) / "profile.json").is_file():
-            profile(root)
-    else:
-        service(root, sys.argv[1])
+    service(project_root(), sys.argv[1])

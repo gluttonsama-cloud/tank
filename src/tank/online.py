@@ -29,7 +29,13 @@ from seedcup.game.bots import make_bot
 from seedcup.game.replay import FORMAT_VERSION
 from seedcup.game.runner import match_info
 from seedcup.server.evaluation_manifest import manifest
-from seedcup.server.hub import PRACTICE_NAMES
+
+try:
+    from seedcup.game.bot_names import BOT_NAMES
+except ModuleNotFoundError:  # SDK 0.4.3
+    from seedcup.server.hub import PRACTICE_NAMES
+else:
+    PRACTICE_NAMES = {tier: name.replace("人机", "练习人机") for tier, name in BOT_NAMES.items()}
 
 from . import practice_priority, versions
 from .eval_plan import SCORE_ITEMS
@@ -313,13 +319,30 @@ def _trial(root: Path, folder: Path, key: str, spec: dict) -> dict:
     return {"seed": 42, "frames": game.tick, "cpu_seconds": cpu}
 
 
-def pack(root: Path, version_id: str) -> dict:
+def _package_data(root, version_id):
     if version_id == "baseline":
         raise OnlineError("请选择一个已保存的参赛策略版本")
     versions.verify(root, version_id)
     source = versions.snapshot_data(root, version_id)
     data = _archive(source, versions.describe(root, version_id)["files"])
-    sha256 = hashlib.sha256(data).hexdigest()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def _existing_package(root, version_id):
+    folder = root / ".local/online/packages"
+    if not folder.is_dir():
+        return None
+    _, digest = _package_data(root, version_id)
+    path = folder / f"{digest}.zip"
+    if not path.is_file():
+        return None
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise OnlineError("本地提交 ZIP 摘要不符")
+    return {"version_id": version_id, "path": str(path), "sha256": digest}
+
+
+def pack(root: Path, version_id: str) -> dict:
+    data, sha256 = _package_data(root, version_id)
     parent = root / ".local/online/packages"
     parent.mkdir(parents=True, exist_ok=True)
     path = parent / f"{sha256}.zip"

@@ -34,26 +34,62 @@ class _SubmissionClient:
         return self.client.request(method, path, **kwargs)
 
 
-def official_score(root, version, *, line):
+def official_score(root, version, *, line, already_submitted_only=False):
     """Serialize both lanes' uploads and retain verified terminal results locally."""
     if not store.enabled(root, line):
         return {"state": "paused"}
     with shard_lock(store.folder(root), "submission") as acquired:
         if not acquired:
             return {"state": "waiting"}
+        archives = {}
+        possible_package = None
+        if already_submitted_only:
+            for path in (root / ".local/online/submissions").glob("*-*.json"):
+                record = read_json(path)
+                if record.get("version_id") == version:
+                    team = path.name.split("-", 1)[0]
+                    archives[team] = max(record["id"], archives.get(team, 0))
+            with store.database(root) as db:
+                known = db.execute(
+                    """SELECT 1 FROM state WHERE line GLOB 'official-*' AND name=?
+                       AND json_type(value, '$.submission')='integer' LIMIT 1""", (version,),
+                ).fetchone()
+            if not archives and not known:
+                possible_package = online._existing_package(root, version)
+                if possible_package is None:
+                    return {"state": "unsubmitted"}
         client = _SubmissionClient(online.OnlineClient.login(root), root, line)
         namespace = f"official-{client.user['id']}"
         saved = store.get(root, namespace, version, {})
         if saved.get("state") in ("completed", "failed"):
             return saved
+        if already_submitted_only and "submission" not in saved:
+            submission = archives.get(str(client.user["id"]))
+            if submission is not None:
+                saved = {"submission": submission}
+            else:
+                possible_package = possible_package or online._existing_package(root, version)
+                if possible_package is None:
+                    return {"state": "unsubmitted"}
         try:
             if "submission" in saved:
                 item = online.status(root, saved["submission"], client=client)
                 if not item.get("evaluation"):
+                    if already_submitted_only:
+                        return {"state": "unsubmitted", "submission": saved["submission"]}
                     # Resume an archived submission without creating another upload.
                     package = {"version_id": version, "path": item["package"]}
                     item = online._submit_evaluation(root, client, item, package,
                                                      client.request("GET", online.SUBMISSIONS))
+            elif possible_package is not None:
+                rows = client.request("GET", online.SUBMISSIONS)["submissions"]
+                item = max((row for row in rows if row["sha256"] == possible_package["sha256"]),
+                           key=lambda row: row["id"], default=None)
+                if item is None:
+                    return {"state": "unsubmitted"}
+                item = online._store(root, client, item, possible_package)
+                if not item.get("evaluation"):
+                    return {"state": "unsubmitted", "submission": item["id"]}
             else:
                 board = online.refresh(root, client=client)
                 known = next((r for r in board["submissions"] if r["version_id"] == version), None)

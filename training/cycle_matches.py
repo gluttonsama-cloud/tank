@@ -11,14 +11,13 @@ import numpy as np
 from seedcup.game import Game, generate_map, parse_action
 from seedcup.game.bots import make_bot
 from seedcup.game.runner import match_info
-from seedcup.server.evaluation_scoring import summarize
 
 from tank import versions
 from tank.eval_plan import digest
 from tank.workspace import read_json, write_json
 
 from .boss_specialist_policy import load_strategy
-from .evaluate_style_router import LocalBot
+from .evaluate_style_router import LocalBot, summarize
 
 
 @dataclass(frozen=True)
